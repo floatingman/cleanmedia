@@ -45,6 +45,35 @@ class RenderError(RuntimeError):
 
 
 # ---------------------------------------------------------------------------
+# Encoder selection
+# ---------------------------------------------------------------------------
+
+_encoder_cache: str | None = None
+
+
+def _pick_h264_encoder() -> list[str]:
+    """Return ffmpeg args for the best available H.264 encoder.
+
+    Prefers NVENC (GPU) when available, falls back to libx264 (CPU).
+    """
+    global _encoder_cache
+    if _encoder_cache is None:
+        try:
+            result = subprocess.run(
+                ["ffmpeg", "-hide_banner", "-encoders"],
+                capture_output=True, text=True, timeout=5,
+            )
+            _encoder_cache = "h264_nvenc" if "h264_nvenc" in result.stdout else "libx264"
+        except Exception:
+            _encoder_cache = "libx264"
+        log.info("Selected H.264 encoder: %s", _encoder_cache)
+
+    if _encoder_cache == "h264_nvenc":
+        return ["-c:v", "h264_nvenc", "-cq", "20", "-preset", "p4"]
+    return ["-c:v", "libx264", "-crf", "18", "-preset", "fast"]
+
+
+# ---------------------------------------------------------------------------
 # Filter builders
 # ---------------------------------------------------------------------------
 
@@ -351,12 +380,13 @@ def _render_segmented(
 
             if seg.needs_reencode:
                 vf = _video_blackout_filter(seg.blackout_intervals, font, time_offset=seg.start)
+                enc = _pick_h264_encoder()
                 cmd = [
                     "ffmpeg", "-y",
                     "-ss", f"{seg.start:.3f}", "-to", f"{seg.end:.3f}",
                     "-i", str(input_path),
                     "-vf", vf,
-                    "-c:v", "libx264", "-crf", "18", "-preset", "fast",
+                    *enc,
                     "-c:a", "copy", "-c:s", "copy",
                     "-avoid_negative_ts", "make_zero",
                     str(seg_file),
@@ -478,7 +508,7 @@ def _render_full(
         cmd += fc_args
         cmd += map_args
         if has_video:
-            cmd += ["-c:v", "libx264", "-crf", "18", "-preset", "fast"]
+            cmd += _pick_h264_encoder()
         else:
             cmd += ["-c:v", "copy"]
         cmd += ["-c:a", "aac", "-b:a", "192k"]
@@ -486,7 +516,7 @@ def _render_full(
         cmd = ["ffmpeg", "-y", "-i", str(input_path)]
         if has_video:
             vf = _video_blackout_filter(vids, font)
-            cmd += ["-vf", vf, "-c:v", "libx264", "-crf", "18", "-preset", "fast"]
+            cmd += ["-vf", vf] + _pick_h264_encoder()
         else:
             cmd += ["-c:v", "copy"]
         if has_audio:
