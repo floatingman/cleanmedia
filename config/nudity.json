@@ -1,0 +1,14 @@
+{
+  "enabled_categories": [
+    "FEMALE_BREAST_EXPOSED",
+    "FEMALE_GENITALIA_EXPOSED",
+    "MALE_GENITALIA_EXPOSED",
+    "ANUS_EXPOSED",
+    "BUTTOCKS_EXPOSED"
+  ],
+  "confidence_threshold": 0.55,
+  "sample_fps": 3,
+  "padding_ms": 500,
+  "scene_merge_gap_ms": 5000,
+  "frame_width": 640
+}

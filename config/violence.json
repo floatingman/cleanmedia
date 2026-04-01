@@ -1,0 +1,12 @@
+{
+  "enabled_categories": [
+    "GORE_BLOODSHED",
+    "VIOLENCE_FIGHTING"
+  ],
+  "confidence_threshold": 0.5,
+  "sample_fps": 2,
+  "padding_ms": 500,
+  "scene_merge_gap_ms": 5000,
+  "frame_width": 640,
+  "detectors": ["siglip_violence"]
+}
