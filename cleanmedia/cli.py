@@ -151,13 +151,17 @@ def _scan_nudity(
     video_path: Path,
     nudity_config: NudityConfig,
     duration: float,
+    preextracted_frames: list[tuple[Path, float]] | None = None,
 ) -> tuple[list, str]:
     """Return (nudity_intervals, source_string). Lazy-imports nudity_detector."""
     from .nudity_detector import NudityDetectError, detect_nudity
     det_names = ", ".join(nudity_config.detectors)
     typer.echo(f"  Starting nudity scan (detectors: [{det_names}]) …")
     try:
-        intervals, source = detect_nudity(video_path, nudity_config, duration, progress=True)
+        intervals, source = detect_nudity(
+            video_path, nudity_config, duration, progress=True,
+            preextracted_frames=preextracted_frames,
+        )
     except NudityDetectError as exc:
         typer.echo(f"ERROR: {exc}", err=True)
         raise typer.Exit(1)
@@ -168,13 +172,17 @@ def _scan_violence(
     video_path: Path,
     violence_config: ViolenceConfig,
     duration: float,
+    preextracted_frames: list[tuple[Path, float]] | None = None,
 ) -> tuple[list, str]:
     """Return (violence_intervals, source_string). Lazy-imports violence_detector."""
     from .violence_detector import ViolenceDetectError, detect_violence
     det_names = ", ".join(violence_config.detectors)
     typer.echo(f"  Starting violence scan (detectors: [{det_names}]) …")
     try:
-        intervals, source = detect_violence(video_path, violence_config, duration, progress=True)
+        intervals, source = detect_violence(
+            video_path, violence_config, duration, progress=True,
+            preextracted_frames=preextracted_frames,
+        )
     except ViolenceDetectError as exc:
         typer.echo(f"ERROR: {exc}", err=True)
         raise typer.Exit(1)
@@ -375,31 +383,91 @@ def process(
     )
     result.save(sidecar)
 
+    # ── Shared frame extraction ─────────────────────────────────────
+    # When both nudity and violence need fresh scans, extract frames once
+    # at the higher fps rate and share them to avoid a redundant ffmpeg pass.
+    need_nudity_scan = nudity and not (prev_result and prev_result.nudity_intervals and prev_result.nudity_source)
+    need_violence_scan = violence and not (prev_result and prev_result.violence_intervals and prev_result.violence_source)
+
+    shared_frames: list[tuple[Path, float]] | None = None
+    _shared_tmpdir = None
+    if need_nudity_scan and need_violence_scan:
+        import tempfile
+        ncfg = NudityConfig.load(nudity_config_file)
+        vcfg = ViolenceConfig.load(violence_config_file)
+
+        # Use the higher fps so both detectors get sufficient temporal resolution
+        shared_fps = max(ncfg.sample_fps, vcfg.sample_fps)
+        shared_width = max(ncfg.frame_width, vcfg.frame_width)
+
+        use_keyframes = (
+            ncfg.extraction_mode == "keyframe"
+            or (ncfg.extraction_mode == "auto" and duration > 600)
+        )
+
+        _shared_tmpdir = tempfile.mkdtemp(prefix="cleanmedia_shared_")
+        shared_tmp = Path(_shared_tmpdir)
+
+        if use_keyframes:
+            from .frame_extractor import extract_keyframes
+            typer.echo(f"--- Extracting shared keyframes for nudity + violence ---")
+            shared_frames = extract_keyframes(
+                video,
+                output_dir=shared_tmp,
+                max_width=shared_width,
+                min_interval_sec=ncfg.keyframe_min_interval_sec,
+                max_interval_sec=ncfg.keyframe_max_interval_sec,
+                scene_threshold=ncfg.keyframe_scene_threshold,
+                duration=duration,
+            )
+        else:
+            from .frame_extractor import extract_frames
+            typer.echo(f"--- Extracting shared frames at {shared_fps} fps for nudity + violence ---")
+            shared_frames = extract_frames(
+                video,
+                fps=shared_fps,
+                output_dir=shared_tmp,
+                max_width=shared_width,
+                duration=duration,
+            )
+        typer.echo(f"  Extracted {len(shared_frames)} frames (shared)")
+
     # ── Nudity ─────────────────────────────────────────────────────────
     nudity_intervals: list = []
     nudity_source = ""
     if nudity:
-        if prev_result and prev_result.nudity_intervals and prev_result.nudity_source:
+        if not need_nudity_scan:
             nudity_intervals = prev_result.nudity_intervals
             nudity_source = prev_result.nudity_source
             typer.echo(f"--- Nudity scan skipped (resumed {len(nudity_intervals)} intervals from sidecar) ---")
         else:
             typer.echo("--- Nudity scan ---")
-            ncfg = NudityConfig.load(nudity_config_file)
-            nudity_intervals, nudity_source = _scan_nudity(video, ncfg, duration)
+            if shared_frames is None:
+                ncfg = NudityConfig.load(nudity_config_file)
+            nudity_intervals, nudity_source = _scan_nudity(
+                video, ncfg, duration, preextracted_frames=shared_frames,
+            )
 
     # ── Violence ──────────────────────────────────────────────────────
     violence_intervals: list = []
     violence_source = ""
     if violence:
-        if prev_result and prev_result.violence_intervals and prev_result.violence_source:
+        if not need_violence_scan:
             violence_intervals = prev_result.violence_intervals
             violence_source = prev_result.violence_source
             typer.echo(f"--- Violence scan skipped (resumed {len(violence_intervals)} intervals from sidecar) ---")
         else:
             typer.echo("--- Violence scan ---")
-            vcfg = ViolenceConfig.load(violence_config_file)
-            violence_intervals, violence_source = _scan_violence(video, vcfg, duration)
+            if shared_frames is None:
+                vcfg = ViolenceConfig.load(violence_config_file)
+            violence_intervals, violence_source = _scan_violence(
+                video, vcfg, duration, preextracted_frames=shared_frames,
+            )
+
+    # Clean up shared frame directory
+    if _shared_tmpdir is not None:
+        import shutil
+        shutil.rmtree(_shared_tmpdir, ignore_errors=True)
 
     # Save complete sidecar
     result.nudity_intervals = nudity_intervals

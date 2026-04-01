@@ -24,6 +24,7 @@ def detect_nudity(
     config: NudityConfig,
     duration: float,
     progress: bool = True,
+    preextracted_frames: list[tuple[Path, float]] | None = None,
 ) -> tuple[list[TimeInterval], str]:
     """Run multi-model nudity detection on *video_path*.
 
@@ -71,39 +72,44 @@ def detect_nudity(
         with tempfile.TemporaryDirectory(prefix="cleanmedia_nudity_") as tmpdir:
             tmp = Path(tmpdir)
 
-            use_keyframes = (
-                config.extraction_mode == "keyframe"
-                or (config.extraction_mode == "auto" and duration > 600)
-            )
-
-            if use_keyframes:
+            if preextracted_frames is not None:
+                frames = preextracted_frames
                 if progress:
-                    print(
-                        f"  Extracting keyframes (scene_threshold={config.keyframe_scene_threshold}, "
-                        f"max_interval={config.keyframe_max_interval_sec}s) ..."
-                    )
-                frames = extract_keyframes(
-                    video_path,
-                    output_dir=tmp,
-                    max_width=config.frame_width,
-                    min_interval_sec=config.keyframe_min_interval_sec,
-                    max_interval_sec=config.keyframe_max_interval_sec,
-                    scene_threshold=config.keyframe_scene_threshold,
-                    duration=duration,
-                )
+                    print(f"  Reusing {len(frames)} pre-extracted frames")
             else:
-                if progress:
-                    print(
-                        f"  Extracting frames at {config.sample_fps} fps "
-                        f"(width <= {config.frame_width}px) ..."
-                    )
-                frames = extract_frames(
-                    video_path,
-                    fps=config.sample_fps,
-                    output_dir=tmp,
-                    max_width=config.frame_width,
-                    duration=duration,
+                use_keyframes = (
+                    config.extraction_mode == "keyframe"
+                    or (config.extraction_mode == "auto" and duration > 600)
                 )
+
+                if use_keyframes:
+                    if progress:
+                        print(
+                            f"  Extracting keyframes (scene_threshold={config.keyframe_scene_threshold}, "
+                            f"max_interval={config.keyframe_max_interval_sec}s) ..."
+                        )
+                    frames = extract_keyframes(
+                        video_path,
+                        output_dir=tmp,
+                        max_width=config.frame_width,
+                        min_interval_sec=config.keyframe_min_interval_sec,
+                        max_interval_sec=config.keyframe_max_interval_sec,
+                        scene_threshold=config.keyframe_scene_threshold,
+                        duration=duration,
+                    )
+                else:
+                    if progress:
+                        print(
+                            f"  Extracting frames at {config.sample_fps} fps "
+                            f"(width <= {config.frame_width}px) ..."
+                        )
+                    frames = extract_frames(
+                        video_path,
+                        fps=config.sample_fps,
+                        output_dir=tmp,
+                        max_width=config.frame_width,
+                        duration=duration,
+                    )
 
             if progress:
                 det_names = ", ".join(d.name for d in active_detectors)
