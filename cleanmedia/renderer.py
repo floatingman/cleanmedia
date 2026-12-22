@@ -561,6 +561,20 @@ def render(
         _run(cmd)
         return
 
+    if has_video:
+        # Segment-based rendering re-encodes only the blackout regions
+        # (expanded to keyframe boundaries) and stream-copies the rest.
+        # Falls back to a full re-encode when the plan is not viable.
+        try:
+            _render_segmented(
+                input_path, audio_intervals, output_path,
+                vids, bleep, bleep_freq, bleep_volume,
+            )
+            return
+        except (RenderError, ValueError) as exc:
+            # ValueError: ffprobe duration parse on an unreadable input.
+            log.warning("Segmented render failed (%s); falling back to full re-encode", exc)
+
     _render_full(
         input_path, audio_intervals, output_path,
         vids, bleep, bleep_freq, bleep_volume,
