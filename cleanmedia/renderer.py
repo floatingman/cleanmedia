@@ -207,12 +207,17 @@ class _Segment:
 
 
 def _probe_keyframes(input_path: Path) -> list[float]:
-    """Return sorted keyframe timestamps (seconds) for the video stream."""
+    """Return sorted keyframe timestamps (seconds) for the video stream.
+
+    Reads packet flags instead of decoding frames with -skip_frame nokey:
+    that frame listing produced no parseable timestamps on ffprobe 4.4,
+    leaving the probe empty and forcing the full re-encode fallback.
+    Packet flags are version-stable and avoid decoding entirely.
+    """
     cmd = [
         "ffprobe",
         "-select_streams", "v:0",
-        "-skip_frame", "nokey",
-        "-show_entries", "frame=pts_time",
+        "-show_entries", "packet=pts_time,flags",
         "-of", "csv=p=0",
         "-v", "error",
         str(input_path),
@@ -223,12 +228,13 @@ def _probe_keyframes(input_path: Path) -> list[float]:
 
     keyframes: list[float] = []
     for line in result.stdout.strip().splitlines():
-        line = line.strip()
-        if line:
-            try:
-                keyframes.append(float(line))
-            except ValueError:
-                continue
+        fields = line.strip().split(",")
+        if len(fields) != 2 or "K" not in fields[1]:
+            continue
+        try:
+            keyframes.append(float(fields[0]))
+        except ValueError:
+            continue
     keyframes.sort()
     return keyframes
 
