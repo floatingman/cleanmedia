@@ -263,6 +263,30 @@ def _parse_segment_list(list_path: Path) -> list[tuple[str, float, float]]:
     return entries
 
 
+def _probe_last_video_pts(input_path: Path) -> float | None:
+    """Return the last video packet's pts_time, or None when unavailable."""
+    try:
+        duration = _probe_duration(input_path)
+        if duration is None:
+            return None
+        start = max(0.0, duration - 1.5)
+        result = subprocess.run(
+            ["ffprobe", "-v", "error", "-select_streams", "v:0",
+             "-show_entries", "packet=pts_time", "-of", "csv=p=0",
+             "-read_intervals", f"{start:.3f}%",
+             str(input_path)],
+            capture_output=True, text=True, timeout=10, check=False,
+        )
+        last = None
+        for line in result.stdout.splitlines():
+            line = line.strip()
+            if line:
+                last = float(line)
+        return last
+    except (subprocess.SubprocessError, OSError, ValueError):
+        return None
+
+
 def _probe_duration(input_path: Path) -> float | None:
     """Return the container duration in seconds, or None when unavailable."""
     try:
@@ -595,14 +619,16 @@ def _render_segmented(
             ]
         _run_with_progress(cmd, duration, audio_base_pct, audio_pct, last_pct)
 
-        # Guard against silent splice damage on untested inputs: a duration
-        # mismatch makes render() fall back to the full re-encode. The
-        # restored start offset legitimately shifts the container by up to
-        # |ts_delta|, so allow for it.
-        out_dur = _probe_duration(output_path)
-        if out_dur is None or abs(out_dur - duration) > 0.1 + abs(ts_delta):
+        # Guard against silent splice damage on untested inputs: compare the
+        # last video packet's timestamp against the source's. Container
+        # duration is unsuitable for this: the segment list's declared
+        # durations and the restored start offset legitimately stretch it by
+        # a few hundred milliseconds.
+        out_last = _probe_last_video_pts(output_path)
+        src_last = _probe_last_video_pts(input_path)
+        if out_last is None or src_last is None or abs(out_last - src_last) > 0.15:
             raise RenderError(
-                f"Segmented output duration {out_dur} differs from source {duration}"
+                f"Segmented output ends at {out_last}, source video ends at {src_last}"
             )
 
         print("PROGRESS:render:100/100", flush=True)
