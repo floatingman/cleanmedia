@@ -116,7 +116,10 @@ def load_sidecar(video_path: Path) -> list[SubtitleEntry] | None:
     """
     stem = video_path.with_suffix("")
     for ext, parser in [(".srt", parse_srt), (".ass", parse_ass), (".ssa", parse_ass)]:
-        candidate = stem.with_suffix(ext)
+        # String concat, not with_suffix(): with_suffix replaces the last dot
+        # segment, so "Release.480P.Group.mkv" would look up "Release.480P.srt"
+        # and never find the real sidecar "Release.480P.Group.srt".
+        candidate = Path(f"{stem}{ext}")
         if candidate.exists():
             raw = candidate.read_text(errors="replace")
             entries = parser(raw)
