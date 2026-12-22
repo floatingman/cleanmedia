@@ -370,10 +370,12 @@ def process(
     source_label = ""
     if no_profanity:
         typer.echo("--- Profanity scan skipped (--no-profanity) ---")
-    elif prev_result and prev_result.intervals:
+    elif prev_result and (prev_result.intervals or prev_result.analysis_source):
+        # A completed zero-hit run still stores a non-empty analysis_source
+        # ("whisper", "subtitle_*"), so it must not be re-run either.
         intervals = prev_result.intervals
         source_label = prev_result.analysis_source
-        typer.echo(f"--- Profanity scan skipped (resumed {len(intervals)} intervals from sidecar) ---")
+        typer.echo(f"--- Profanity scan skipped (resumed {len(intervals)} interval(s) from sidecar) ---")
     else:
         typer.echo("--- Profanity scan ---")
         intervals, source_label = _scan_profanity(video, config, probe_data, duration, whisper, audio_stream_index=audio_track)
@@ -393,8 +395,11 @@ def process(
     # ── Shared frame extraction ─────────────────────────────────────
     # When both nudity and violence need fresh scans, extract frames once
     # at the higher fps rate and share them to avoid a redundant ffmpeg pass.
-    need_nudity_scan = nudity and not (prev_result and prev_result.nudity_intervals and prev_result.nudity_source)
-    need_violence_scan = violence and not (prev_result and prev_result.violence_intervals and prev_result.violence_source)
+    # nudity_source/violence_source are non-empty whenever the detector phase
+    # ran (set before detection), even with zero hits; only an empty source
+    # means "never scanned".
+    need_nudity_scan = nudity and not (prev_result and prev_result.nudity_source)
+    need_violence_scan = violence and not (prev_result and prev_result.violence_source)
 
     shared_frames: list[tuple[Path, float]] | None = None
     _shared_tmpdir = None
