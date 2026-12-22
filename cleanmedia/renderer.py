@@ -205,6 +205,39 @@ class _Segment:
         return self.end - self.start
 
 
+def _probe_video_codec(input_path: Path) -> tuple[str | None, str | None]:
+    """Return (codec_name, pix_fmt) of the first video stream, or (None, None)."""
+    try:
+        result = subprocess.run(
+            ["ffprobe", "-v", "error", "-select_streams", "v:0",
+             "-show_entries", "stream=codec_name,pix_fmt",
+             "-of", "csv=p=0", str(input_path)],
+            capture_output=True, text=True, timeout=10, check=False,
+        )
+        if result.returncode != 0:
+            return None, None
+        fields = result.stdout.strip().split(",")
+        if len(fields) >= 2:
+            return fields[0], fields[1]
+    except Exception:
+        pass
+    return None, None
+
+
+def _probe_start_time(input_path: Path, stream: str = "v:0") -> float:
+    """Return the start_time of *stream*, or 0.0 when unavailable."""
+    try:
+        result = subprocess.run(
+            ["ffprobe", "-v", "error", "-select_streams", stream,
+             "-show_entries", "stream=start_time",
+             "-of", "default=noprint_wrappers=1:nokey=1", str(input_path)],
+            capture_output=True, text=True, timeout=10, check=False,
+        )
+        return float(result.stdout.strip())
+    except Exception:
+        return 0.0
+
+
 def _probe_keyframes(input_path: Path) -> list[float]:
     """Return sorted keyframe timestamps (seconds) for the video stream.
 
@@ -589,17 +622,30 @@ def render(
 
     if has_video:
         # Segment-based rendering re-encodes only the blackout regions
-        # (expanded to keyframe boundaries) and stream-copies the rest.
-        # Falls back to a full re-encode when the plan is not viable.
-        try:
-            _render_segmented(
-                input_path, audio_intervals, output_path,
-                vids, bleep, bleep_freq, bleep_volume,
+        # (expanded to keyframe boundaries) and stream-copies the rest. It
+        # splices newly encoded H.264 into copied source packets, so it is
+        # only valid for 8-bit H.264 sources in YUV420P; any other codec or
+        # bit depth falls back to a full re-encode. Any failure (probe
+        # timeouts, unreadable input, plan problems) also falls back rather
+        # than crashing a render that would otherwise succeed.
+        codec, pix_fmt = _probe_video_codec(input_path)
+        if codec == "h264" and pix_fmt == "yuv420p":
+            try:
+                _render_segmented(
+                    input_path, audio_intervals, output_path,
+                    vids, bleep, bleep_freq, bleep_volume,
+                )
+                return
+            except Exception:
+                log.warning(
+                    "Segmented render failed; falling back to full re-encode",
+                    exc_info=True,
+                )
+        else:
+            log.info(
+                "Source video is %s/%s; using full re-encode for blackout",
+                codec, pix_fmt,
             )
-            return
-        except (RenderError, ValueError) as exc:
-            # ValueError: ffprobe duration parse on an unreadable input.
-            log.warning("Segmented render failed (%s); falling back to full re-encode", exc)
 
     _render_full(
         input_path, audio_intervals, output_path,
