@@ -9,7 +9,6 @@ Supports:
 from __future__ import annotations
 
 import logging
-import os
 import re as _re
 import subprocess
 from dataclasses import dataclass
@@ -365,54 +364,66 @@ def _render_segmented(
     temp_files: list[Path] = []
     last_pct: list[int] = [-1]
 
-    # Compute progress weights: re-encode at full weight, stream-copy at 1/50th
-    total_weight = sum(
-        seg.duration if seg.needs_reencode else seg.duration / 50.0
-        for seg in segments
-    )
-    # Segments get 90% of progress, concat 2%, audio pass 8%
-    seg_pct_total = 90
+    # Progress: split pass 40%, region re-encodes 50%, concat 2%, audio 8%
+    split_pct = 40
+    enc_pct_total = 50
     concat_pct = 2
     audio_pct = 8
+    enc_total_dur = sum(
+        seg.duration for seg in segments if seg.needs_reencode
+    )
 
     try:
-        # Step 3: Generate segment temp files
-        pct_used = 0
+        # Step 3: Split the video stream into keyframe-aligned, video-only
+        # segment files in one streaming pass. No input seeking: matroska
+        # seeking is unreliable across ffmpeg versions (wrong cut points and
+        # shifted filter timelines). Audio and subtitles are remuxed from the
+        # source in the final pass.
+        cut_points = [f"{seg.start:.3f}" for seg in segments[1:]]
+        seg_pattern = temp_dir / ".cleanmedia_seg_%04d.mkv"
+        cmd = [
+            "ffmpeg", "-y",
+            "-i", str(input_path),
+            "-f", "segment",
+            "-reset_timestamps", "1",
+            "-map", "0:v", "-c:v", "copy", "-an",
+        ]
+        if cut_points:
+            cmd += ["-segment_times", ",".join(cut_points)]
+        cmd += [str(seg_pattern)]
+        _run_with_progress(cmd, duration, 0, split_pct, last_pct)
+
+        # Re-encode the blackout regions in place.
+        pct_used = split_pct
         for i, seg in enumerate(segments):
-            seg_weight = seg.duration if seg.needs_reencode else seg.duration / 50.0
-            seg_pct_range = max(1, int(seg_weight / total_weight * seg_pct_total)) if total_weight > 0 else 1
             seg_file = temp_dir / f".cleanmedia_seg_{i:04d}.mkv"
             temp_files.append(seg_file)
-
-            if seg.needs_reencode:
-                vf = _video_blackout_filter(seg.blackout_intervals, font, time_offset=seg.start)
-                enc = _pick_h264_encoder()
-                cmd = [
-                    "ffmpeg", "-y",
-                    "-ss", f"{seg.start:.3f}", "-to", f"{seg.end:.3f}",
-                    "-i", str(input_path),
-                    "-vf", vf,
-                    *enc,
-                    "-c:a", "copy", "-c:s", "copy",
-                    "-avoid_negative_ts", "make_zero",
-                    str(seg_file),
-                ]
-            else:
-                cmd = [
-                    "ffmpeg", "-y",
-                    "-ss", f"{seg.start:.3f}", "-to", f"{seg.end:.3f}",
-                    "-i", str(input_path),
-                    "-c", "copy",
-                    "-avoid_negative_ts", "make_zero",
-                    str(seg_file),
-                ]
-
+            if not seg.needs_reencode:
+                continue
+            seg_pct_range = (
+                max(1, int(seg.duration / enc_total_dur * enc_pct_total))
+                if enc_total_dur > 0 else 1
+            )
+            reenc_file = temp_dir / f".cleanmedia_reenc_{i:04d}.mkv"
+            temp_files.append(reenc_file)
+            vf = _video_blackout_filter(seg.blackout_intervals, font, time_offset=seg.start)
+            enc = _pick_h264_encoder()
+            cmd = [
+                "ffmpeg", "-y",
+                "-i", str(seg_file),
+                "-vf", vf,
+                *enc,
+                "-an",
+                str(reenc_file),
+            ]
             _run_with_progress(cmd, seg.duration, pct_used, seg_pct_range, last_pct)
+            reenc_file.replace(seg_file)
+            temp_files.remove(reenc_file)
             pct_used += seg_pct_range
 
         # Ensure we report reaching the end of segment phase
-        if last_pct[0] < seg_pct_total:
-            pct = min(seg_pct_total, 90)
+        if last_pct[0] < split_pct + enc_pct_total:
+            pct = min(split_pct + enc_pct_total, 90)
             if pct > last_pct[0]:
                 print(f"PROGRESS:render:{pct}/100", flush=True)
                 last_pct[0] = pct
@@ -435,41 +446,50 @@ def _render_segmented(
             "-c", "copy",
             str(concat_temp),
         ]
-        _run_with_progress(cmd, duration, seg_pct_total, concat_pct, last_pct)
+        _run_with_progress(cmd, duration, split_pct + enc_pct_total, concat_pct, last_pct)
 
-        # Step 5: Audio pass (or just move the concat output)
-        if has_audio:
-            audio_base_pct = seg_pct_total + concat_pct
-            if bleep:
-                cmd = [
-                    "ffmpeg", "-y",
-                    "-i", str(concat_temp),
-                    "-f", "lavfi", "-i", f"sine=frequency={bleep_freq}:sample_rate=48000",
-                ]
-                # Build bleep filter (no video intervals — video is already done)
-                fc_args, map_args = _bleep_filter_complex(
-                    audio_intervals, [], None, bleep_freq, bleep_volume,
-                )
-                cmd += fc_args
-                cmd += map_args
-                cmd += ["-c:v", "copy", "-c:a", "aac", "-b:a", "192k"]
-                cmd += ["-c:s", "copy", str(output_path)]
-            else:
-                cmd = [
-                    "ffmpeg", "-y",
-                    "-i", str(concat_temp),
-                    "-c:v", "copy",
-                    "-af", _audio_filter(audio_intervals),
-                    "-c:a", "aac", "-b:a", "192k",
-                    "-c:s", "copy",
-                    str(output_path),
-                ]
-            _run_with_progress(cmd, duration, audio_base_pct, audio_pct, last_pct)
+        # Step 5: Final pass — remux the assembled video with the source's
+        # audio and subtitle streams, applying the audio treatment. Subtitle
+        # cues come from the source with their original absolute timestamps.
+        audio_base_pct = split_pct + enc_pct_total + concat_pct
+        if has_audio and bleep:
+            cond = _conditions(audio_intervals)
+            cmd = [
+                "ffmpeg", "-y",
+                "-i", str(concat_temp),
+                "-i", str(input_path),
+                "-f", "lavfi", "-i", f"sine=frequency={bleep_freq}:sample_rate=48000",
+                "-filter_complex",
+                (
+                    f"[1:a]volume='if({cond},0,1)':eval=frame[orig];"
+                    f"[2:a]volume='if({cond},{bleep_volume:.2f},0)':eval=frame[bleep];"
+                    f"[orig][bleep]amix=inputs=2:duration=first:normalize=0[aout]"
+                ),
+                "-map", "0:v", "-map", "[aout]", "-map", "1:s?",
+                "-c:v", "copy", "-c:a", "aac", "-b:a", "192k", "-c:s", "copy",
+                str(output_path),
+            ]
+        elif has_audio:
+            cmd = [
+                "ffmpeg", "-y",
+                "-i", str(concat_temp),
+                "-i", str(input_path),
+                "-map", "0:v", "-map", "1:a", "-map", "1:s?",
+                "-c:v", "copy",
+                "-af", _audio_filter(audio_intervals),
+                "-c:a", "aac", "-b:a", "192k", "-c:s", "copy",
+                str(output_path),
+            ]
         else:
-            # No audio processing needed — just move concat result to output
-            os.replace(str(concat_temp), str(output_path))
-            # Remove concat_temp from cleanup list since it's now the output
-            temp_files.remove(concat_temp)
+            cmd = [
+                "ffmpeg", "-y",
+                "-i", str(concat_temp),
+                "-i", str(input_path),
+                "-map", "0:v", "-map", "1:a?", "-map", "1:s?",
+                "-c:v", "copy", "-c:a", "copy", "-c:s", "copy",
+                str(output_path),
+            ]
+        _run_with_progress(cmd, duration, audio_base_pct, audio_pct, last_pct)
 
         print("PROGRESS:render:100/100", flush=True)
 
