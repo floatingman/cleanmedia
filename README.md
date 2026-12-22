@@ -26,6 +26,8 @@ Detect and filter profanity, nudity, and violence from video files using AI mode
 ```bash
 git clone https://github.com/MikeBlom/cleanmedia.git
 cd cleanmedia
+python3 -m venv .venv
+source .venv/bin/activate
 pip install -e .
 ```
 
@@ -34,6 +36,9 @@ With all detection backends:
 ```bash
 pip install -e ".[all-detectors]"
 ```
+
+> [!NOTE]
+> `pip install` must run inside the virtual environment. Python from Homebrew or a system package manager is externally managed ([PEP 668](https://peps.python.org/pep-0668/)) and refuses installs outside a venv with `externally-managed-environment`.
 
 ## Quick Start
 
@@ -76,11 +81,11 @@ Use `cleanmedia <command> --help` for full option details.
 
 ## Configuration
 
-Detection settings are managed via JSON config files in the `config/` directory:
+Shipped defaults live in `cleanmedia/defaults/` inside the package:
 
-- **`config/profanity.json`** — word/phrase blocklist, Whisper model, padding
-- **`config/nudity.json`** — detector backends, confidence thresholds, sampling rate
-- **`config/violence.json`** — detector backends, confidence thresholds, sampling rate
+- **`cleanmedia/defaults/profanity.json`** — word/phrase blocklist, Whisper model, padding
+- **`cleanmedia/defaults/nudity.json`** — detector backends, confidence thresholds, sampling rate
+- **`cleanmedia/defaults/violence.json`** — detector backends, confidence thresholds, sampling rate
 
 Override the default config path with CLI flags:
 
