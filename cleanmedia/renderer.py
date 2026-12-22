@@ -225,17 +225,28 @@ def _probe_video_codec(input_path: Path) -> tuple[str | None, str | None]:
 
 
 def _probe_start_time(input_path: Path, stream: str = "v:0") -> float:
-    """Return the start_time of *stream*, or 0.0 when unavailable."""
+    """Return the first packet timestamp of *stream*, or 0.0 when unavailable.
+
+    Uses the first packet instead of the stream's start_time metadata, which
+    matroska can report differently from where packets actually sit (a
+    phantom offset here becomes a constant A/V shift after the concat pass).
+    """
     try:
         result = subprocess.run(
             ["ffprobe", "-v", "error", "-select_streams", stream,
-             "-show_entries", "stream=start_time",
-             "-of", "default=noprint_wrappers=1:nokey=1", str(input_path)],
+             "-show_entries", "packet=pts_time",
+             "-of", "csv=p=0", "-read_intervals", "0%1",
+             str(input_path)],
             capture_output=True, text=True, timeout=10, check=False,
         )
-        return float(result.stdout.strip())
+        for line in result.stdout.splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            return float(line)
     except (subprocess.SubprocessError, OSError, ValueError):
-        return 0.0
+        pass
+    return 0.0
 
 
 def _parse_segment_list(list_path: Path) -> list[tuple[str, float, float]]:
@@ -493,6 +504,7 @@ def _render_segmented(
                 "-i", str(seg_file),
                 "-vf", vf,
                 *enc,
+                "-bf", "0",
                 "-an",
                 str(reenc_file),
             ]
@@ -511,8 +523,12 @@ def _render_segmented(
         # Step 4: Concatenate
         concat_list = temp_dir / ".cleanmedia_concat.txt"
         temp_files.append(concat_list)
+        # duration lines pin each boundary to the muxer's actual span, so a
+        # re-encode whose container timestamps drift (B-frame delay, mkv
+        # non-negative shift) cannot push every following segment later.
         concat_list.write_text(
-            "\n".join(f"file '{name}'" for name, _s, _e in actual) + "\n"
+            "".join(f"file '{name}'\nduration {end - start:.6f}\n"
+                    for name, start, end in actual)
         )
 
         has_audio = bool(audio_intervals)
