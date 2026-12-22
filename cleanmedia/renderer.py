@@ -580,9 +580,11 @@ def _render_segmented(
         _run_with_progress(cmd, duration, audio_base_pct, audio_pct, last_pct)
 
         # Guard against silent splice damage on untested inputs: a duration
-        # mismatch makes render() fall back to the full re-encode.
+        # mismatch makes render() fall back to the full re-encode. The
+        # restored start offset legitimately shifts the container by up to
+        # |ts_delta|, so allow for it.
         out_dur = _probe_duration(output_path)
-        if out_dur is None or abs(out_dur - duration) > 0.1:
+        if out_dur is None or abs(out_dur - duration) > 0.1 + abs(ts_delta):
             raise RenderError(
                 f"Segmented output duration {out_dur} differs from source {duration}"
             )
@@ -692,7 +694,10 @@ def render(
         # timeouts, unreadable input, plan problems) also falls back rather
         # than crashing a render that would otherwise succeed.
         codec, pix_fmt = _probe_video_codec(input_path)
-        if codec == "h264" and pix_fmt == "yuv420p":
+        start_delta = (
+            abs(_probe_start_time(input_path, "v:0") - _probe_start_time(input_path, "a:0"))
+        )
+        if codec == "h264" and pix_fmt == "yuv420p" and start_delta <= 0.5:
             try:
                 _render_segmented(
                     input_path, audio_intervals, output_path,
@@ -706,8 +711,8 @@ def render(
                 )
         else:
             log.info(
-                "Source video is %s/%s; using full re-encode for blackout",
-                codec, pix_fmt,
+                "Source video is %s/%s with v/a start delta %.3fs; using full re-encode",
+                codec, pix_fmt, start_delta,
             )
 
     _render_full(
