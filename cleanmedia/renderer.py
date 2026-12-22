@@ -235,7 +235,7 @@ def _probe_start_time(input_path: Path, stream: str = "v:0") -> float:
         result = subprocess.run(
             ["ffprobe", "-v", "error", "-select_streams", stream,
              "-show_entries", "packet=pts_time",
-             "-of", "csv=p=0", "-read_intervals", "0%1",
+             "-of", "csv=p=0", "-read_intervals", "%+#1",
              str(input_path)],
             capture_output=True, text=True, timeout=10, check=False,
         )
