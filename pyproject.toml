@@ -35,3 +35,6 @@ cleanmedia = "cleanmedia.cli:app"
 [tool.setuptools.packages.find]
 where = ["."]
 include = ["cleanmedia*"]
+
+[tool.setuptools.package-data]
+"cleanmedia.defaults" = ["*.json"]

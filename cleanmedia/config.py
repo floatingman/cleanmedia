@@ -5,9 +5,9 @@ import json
 from dataclasses import dataclass, field
 from pathlib import Path
 
-_DEFAULT_PROFANITY = Path(__file__).parent.parent / "config" / "profanity.json"
-_DEFAULT_NUDITY = Path(__file__).parent.parent / "config" / "nudity.json"
-_DEFAULT_VIOLENCE = Path(__file__).parent.parent / "config" / "violence.json"
+_DEFAULT_PROFANITY = Path(__file__).parent / "defaults" / "profanity.json"
+_DEFAULT_NUDITY = Path(__file__).parent / "defaults" / "nudity.json"
+_DEFAULT_VIOLENCE = Path(__file__).parent / "defaults" / "violence.json"
 
 
 @dataclass
