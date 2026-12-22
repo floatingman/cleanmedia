@@ -219,7 +219,7 @@ def _probe_video_codec(input_path: Path) -> tuple[str | None, str | None]:
         fields = result.stdout.strip().split(",")
         if len(fields) >= 2:
             return fields[0], fields[1]
-    except Exception:
+    except (subprocess.SubprocessError, OSError, ValueError):
         pass
     return None, None
 
@@ -234,8 +234,35 @@ def _probe_start_time(input_path: Path, stream: str = "v:0") -> float:
             capture_output=True, text=True, timeout=10, check=False,
         )
         return float(result.stdout.strip())
-    except Exception:
+    except (subprocess.SubprocessError, OSError, ValueError):
         return 0.0
+
+
+def _parse_segment_list(list_path: Path) -> list[tuple[str, float, float]]:
+    """Parse a segment muxer CSV list into (filename, start, end) tuples."""
+    entries: list[tuple[str, float, float]] = []
+    for line in list_path.read_text().splitlines():
+        fields = line.strip().split(",")
+        if len(fields) != 3:
+            continue
+        try:
+            entries.append((fields[0], float(fields[1]), float(fields[2])))
+        except ValueError:
+            continue
+    return entries
+
+
+def _probe_duration(input_path: Path) -> float | None:
+    """Return the container duration in seconds, or None when unavailable."""
+    try:
+        result = subprocess.run(
+            ["ffprobe", "-v", "error", "-show_entries", "format=duration",
+             "-of", "default=noprint_wrappers=1:nokey=1", str(input_path)],
+            capture_output=True, text=True, timeout=10, check=False,
+        )
+        return float(result.stdout.strip())
+    except (subprocess.SubprocessError, OSError, ValueError):
+        return None
 
 
 def _probe_keyframes(input_path: Path) -> list[float]:
@@ -254,7 +281,7 @@ def _probe_keyframes(input_path: Path) -> list[float]:
         "-v", "error",
         str(input_path),
     ]
-    result = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+    result = subprocess.run(cmd, capture_output=True, text=True, timeout=120, check=False)
     if result.returncode != 0:
         raise RenderError(f"Keyframe probe failed: {result.stderr.strip()}")
 
@@ -414,32 +441,52 @@ def _render_segmented(
         # source in the final pass.
         cut_points = [f"{seg.start:.3f}" for seg in segments[1:]]
         seg_pattern = temp_dir / ".cleanmedia_seg_%04d.mkv"
+        seg_list = temp_dir / ".cleanmedia_seglist.csv"
         cmd = [
             "ffmpeg", "-y",
             "-i", str(input_path),
             "-f", "segment",
+            "-segment_time_delta", "0.02",
+            "-segment_list", str(seg_list),
+            "-segment_list_type", "csv",
             "-reset_timestamps", "1",
-            "-map", "0:v", "-c:v", "copy", "-an",
+            "-map", "0:v:0", "-c:v", "copy", "-an",
         ]
         if cut_points:
             cmd += ["-segment_times", ",".join(cut_points)]
         cmd += [str(seg_pattern)]
         _run_with_progress(cmd, duration, 0, split_pct, last_pct)
 
+        # Drive re-encoding from the muxer's actual segment boundaries: the
+        # plan's cut points are keyframe timestamps, but rounding can shift
+        # the real split, and every later offset depends on it.
+        actual = _parse_segment_list(seg_list)
+        if len(actual) != len(segments):
+            raise RenderError(
+                f"Segment muxer produced {len(actual)} segment(s), expected {len(segments)}"
+            )
+        for i, seg in enumerate(segments):
+            _name, start, end = actual[i]
+            if abs(start - seg.start) > 0.5 or abs(end - seg.end) > 0.5:
+                raise RenderError(
+                    f"Segment {i} boundaries {start:.3f}-{end:.3f} deviate from plan "
+                    f"{seg.start:.3f}-{seg.end:.3f}"
+                )
+            temp_files.append(temp_dir / actual[i][0])
+
         # Re-encode the blackout regions in place.
         pct_used = split_pct
         for i, seg in enumerate(segments):
-            seg_file = temp_dir / f".cleanmedia_seg_{i:04d}.mkv"
-            temp_files.append(seg_file)
             if not seg.needs_reencode:
                 continue
+            seg_file = temp_dir / actual[i][0]
             seg_pct_range = (
                 max(1, int(seg.duration / enc_total_dur * enc_pct_total))
                 if enc_total_dur > 0 else 1
             )
             reenc_file = temp_dir / f".cleanmedia_reenc_{i:04d}.mkv"
             temp_files.append(reenc_file)
-            vf = _video_blackout_filter(seg.blackout_intervals, font, time_offset=seg.start)
+            vf = _video_blackout_filter(seg.blackout_intervals, font, time_offset=actual[i][1])
             enc = _pick_h264_encoder()
             cmd = [
                 "ffmpeg", "-y",
@@ -465,7 +512,7 @@ def _render_segmented(
         concat_list = temp_dir / ".cleanmedia_concat.txt"
         temp_files.append(concat_list)
         concat_list.write_text(
-            "\n".join(f"file '{seg_file.name}'" for seg_file in temp_files[:-1]) + "\n"
+            "\n".join(f"file '{name}'" for name, _s, _e in actual) + "\n"
         )
 
         has_audio = bool(audio_intervals)
@@ -484,11 +531,17 @@ def _render_segmented(
         # Step 5: Final pass — remux the assembled video with the source's
         # audio and subtitle streams, applying the audio treatment. Subtitle
         # cues come from the source with their original absolute timestamps.
+        # The segment muxer resets timestamps to zero, so restore the source
+        # video's start offset to keep video/audio sync identical to the
+        # source (TS-derived remuxes can start well past zero).
         audio_base_pct = split_pct + enc_pct_total + concat_pct
+        ts_delta = _probe_start_time(input_path) - _probe_start_time(concat_temp)
+        ts_prefix = ["-itsoffset", f"{ts_delta:.3f}"] if abs(ts_delta) > 0.001 else []
         if has_audio and bleep:
             cond = _conditions(audio_intervals)
             cmd = [
                 "ffmpeg", "-y",
+                *ts_prefix,
                 "-i", str(concat_temp),
                 "-i", str(input_path),
                 "-f", "lavfi", "-i", f"sine=frequency={bleep_freq}:sample_rate=48000",
@@ -505,6 +558,7 @@ def _render_segmented(
         elif has_audio:
             cmd = [
                 "ffmpeg", "-y",
+                *ts_prefix,
                 "-i", str(concat_temp),
                 "-i", str(input_path),
                 "-map", "0:v", "-map", "1:a", "-map", "1:s?",
@@ -516,6 +570,7 @@ def _render_segmented(
         else:
             cmd = [
                 "ffmpeg", "-y",
+                *ts_prefix,
                 "-i", str(concat_temp),
                 "-i", str(input_path),
                 "-map", "0:v", "-map", "1:a?", "-map", "1:s?",
@@ -523,6 +578,14 @@ def _render_segmented(
                 str(output_path),
             ]
         _run_with_progress(cmd, duration, audio_base_pct, audio_pct, last_pct)
+
+        # Guard against silent splice damage on untested inputs: a duration
+        # mismatch makes render() fall back to the full re-encode.
+        out_dur = _probe_duration(output_path)
+        if out_dur is None or abs(out_dur - duration) > 0.1:
+            raise RenderError(
+                f"Segmented output duration {out_dur} differs from source {duration}"
+            )
 
         print("PROGRESS:render:100/100", flush=True)
 
