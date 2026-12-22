@@ -136,6 +136,19 @@ def _scan_profanity(
             typer.echo(f"  Whisper refinement complete ({len(segments)} segments, {len(raw)} word-level hits).")
             if raw:
                 source_label = "subtitle_whisper_hybrid"
+                # A global all-or-nothing fallback would still drop subtitle
+                # cues Whisper failed to hear (music, crosstalk, mishearing).
+                # Keep every cue with no overlapping word-level hit.
+                rescued = [
+                    hit for hit in subtitle_hits
+                    if not any(w.start < hit.end and w.end > hit.start for w in raw)
+                ]
+                if rescued:
+                    typer.echo(
+                        f"  {len(rescued)} subtitle cue(s) had no matching Whisper "
+                        "speech; keeping subtitle-derived intervals."
+                    )
+                    raw = raw + rescued
             else:
                 # Whisper heard no matching speech in the refinement windows
                 # (dubs, music-only audio, silence). Keep the subtitle-derived
