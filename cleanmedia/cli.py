@@ -133,8 +133,15 @@ def _scan_profanity(
                 raise typer.Exit(1)
 
             raw = detect_from_transcript(segments, config)
-            source_label = "subtitle_whisper_hybrid"
             typer.echo(f"  Whisper refinement complete ({len(segments)} segments, {len(raw)} word-level hits).")
+            if raw:
+                source_label = "subtitle_whisper_hybrid"
+            else:
+                # Whisper heard no matching speech in the refinement windows
+                # (dubs, music-only audio, silence). Keep the subtitle-derived
+                # intervals instead of dropping them.
+                raw = subtitle_hits
+                typer.echo("  No word-level hits; keeping subtitle-derived intervals.")
         else:
             raw = []
 
